@@ -1,0 +1,49 @@
+name: transcode
+on:
+  workflow_dispatch:
+    inputs:
+      key:
+        description: "R2 里 inbox/ 下的文件，例：inbox/abc.mp4"
+        required: true
+      height:
+        description: "输出高度（720 / 1080）"
+        default: "720"
+permissions:
+  contents: read
+concurrency: transcode
+jobs:
+  hls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      EP: ${{ secrets.R2_ENDPOINT }}
+      KEY: ${{ inputs.key }}
+      H: ${{ inputs.height }}
+    steps:
+      - name: 准备 ffmpeg
+        run: |
+          T0=$(date +%s); sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null; ffmpeg -version | head -1; echo "SETUP=$(( $(date +%s)-T0 ))s"
+      - name: 下载
+        run: |
+          case "$KEY" in inbox/*) ;; *) echo "只处理 inbox/ 下的文件"; exit 1;; esac
+          T0=$(date +%s); aws s3 cp "s3://hxh-video/$KEY" in.bin --endpoint-url "$EP" --only-show-errors; ls -la in.bin; echo "DL=$(( $(date +%s)-T0 ))s"
+      - name: 转 HLS
+        run: |
+          NAME=$(basename "$KEY"); NAME="${NAME%.*}"; echo "NAME=$NAME" >> $GITHUB_ENV
+          DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 in.bin); echo "片长 ${DUR}s"
+          mkdir out; T0=$(date +%s)
+          ffmpeg -hide_banner -loglevel error -i in.bin -vf "scale=-2:'min($H,ih)'" -c:v libx264 -preset veryfast -crf 23 -g 60 -keyint_min 60 -sc_threshold 0 \
+            -c:a aac -b:a 128k -ac 2 -f hls -hls_time 6 -hls_playlist_type vod -hls_segment_filename "out/seg_%04d.ts" out/index.m3u8
+          T=$(( $(date +%s)-T0 )); echo "转档 ${T}s，片长 ${DUR}s，倍速 $(awk -v d=$DUR -v t=$T 'BEGIN{printf "%.2f", d/(t>0?t:1)}')x"; du -sh out; ls out | wc -l
+          echo "## 转档结果" >> $GITHUB_STEP_SUMMARY; echo "片长 ${DUR}s；转档 ${T}s；输出 $(du -sh out|cut -f1)" >> $GITHUB_STEP_SUMMARY
+      - name: 上传
+        run: |
+          T0=$(date +%s)
+          aws s3 cp out "s3://hxh-video/video/$NAME/" --recursive --endpoint-url "$EP" --only-show-errors \
+            --exclude "*" --include "*.ts" --content-type video/mp2t --cache-control "public, max-age=31536000, immutable"
+          aws s3 cp out/index.m3u8 "s3://hxh-video/video/$NAME/index.m3u8" --endpoint-url "$EP" --only-show-errors \
+            --content-type application/vnd.apple.mpegurl --cache-control "public, max-age=300"
+          echo "UL=$(( $(date +%s)-T0 ))s"; echo "输出：video/$NAME/index.m3u8" | tee -a $GITHUB_STEP_SUMMARY
