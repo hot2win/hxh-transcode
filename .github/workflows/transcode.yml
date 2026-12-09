@@ -1,49 +1,88 @@
+# 自动转 HLS：每 10 分钟看一次 R2 hxh-video 的 inbox/（手机用 OpenList 传到 /video/inbox/），
+# 有新片就 ffmpeg 转 720p HLS → 放 R2 video/<片名>/（热）＋ ImgBed /tg 的 hls/<片名>/（冷，Telegram 频道）
+# → Telegram 通知播放网址 → 删掉 inbox 原档。也可手动指定一个档。
 name: transcode
 on:
+  schedule: [{ cron: "*/10 * * * *" }]
   workflow_dispatch:
     inputs:
-      key:
-        description: "R2 里 inbox/ 下的文件，例：inbox/abc.mp4"
-        required: true
-      height:
-        description: "输出高度（720 / 1080）"
-        default: "720"
-permissions:
-  contents: read
-concurrency: transcode
+      key: { description: "只转这一个（例：inbox/abc.mp4）；留空 = 转 inbox/ 全部", default: "" }
+      height: { description: "输出高度（720 / 1080）", default: "720" }
+permissions: { contents: read }
+concurrency: { group: transcode, cancel-in-progress: false }
 jobs:
   hls:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: auto
       EP: ${{ secrets.R2_ENDPOINT }}
-      KEY: ${{ inputs.key }}
-      H: ${{ inputs.height }}
+      IMGBED: https://hxh-imgbed.hxh-c.workers.dev
+      IMGBED_TOKEN: ${{ secrets.IMGBED_TOKEN }}
+      BOT: ${{ secrets.TG_BOT_TOKEN }}
+      CHAT: ${{ secrets.TG_CHAT_ID }}
+      H: ${{ inputs.height || '720' }}
+      ONE: ${{ inputs.key }}
+      SITE: https://openbb.kdns.fr
     steps:
+      - name: 看收件夹
+        id: ls
+        run: |
+          if [ -n "$ONE" ]; then echo "$ONE" > todo.txt; else
+            aws s3api list-objects-v2 --bucket hxh-video --prefix inbox/ --endpoint-url "$EP" --query 'Contents[].Key' --output text 2>/dev/null | tr '\t' '\n' | grep -iE '\.(mp4|mov|mkv|webm|m4v|avi)$' > todo.txt || true
+          fi
+          N=$(grep -c . todo.txt || true); echo "待转 $N 部"; cat todo.txt
+          echo "n=$N" >> $GITHUB_OUTPUT
       - name: 准备 ffmpeg
+        if: steps.ls.outputs.n != '0'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null && ffmpeg -version | head -1
+      - name: 转档、上传
+        if: steps.ls.outputs.n != '0'
         run: |
-          T0=$(date +%s); sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null; ffmpeg -version | head -1; echo "SETUP=$(( $(date +%s)-T0 ))s"
-      - name: 下载
-        run: |
-          case "$KEY" in inbox/*) ;; *) echo "只处理 inbox/ 下的文件"; exit 1;; esac
-          T0=$(date +%s); aws s3 cp "s3://hxh-video/$KEY" in.bin --endpoint-url "$EP" --only-show-errors; ls -la in.bin; echo "DL=$(( $(date +%s)-T0 ))s"
-      - name: 转 HLS
-        run: |
-          NAME=$(basename "$KEY"); NAME="${NAME%.*}"; echo "NAME=$NAME" >> $GITHUB_ENV
-          DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 in.bin); echo "片长 ${DUR}s"
-          mkdir out; T0=$(date +%s)
-          ffmpeg -hide_banner -loglevel error -i in.bin -vf "scale=-2:'min($H,ih)'" -c:v libx264 -preset veryfast -crf 23 -g 60 -keyint_min 60 -sc_threshold 0 \
-            -c:a aac -b:a 128k -ac 2 -f hls -hls_time 6 -hls_playlist_type vod -hls_segment_filename "out/seg_%04d.ts" out/index.m3u8
-          T=$(( $(date +%s)-T0 )); echo "转档 ${T}s，片长 ${DUR}s，倍速 $(awk -v d=$DUR -v t=$T 'BEGIN{printf "%.2f", d/(t>0?t:1)}')x"; du -sh out; ls out | wc -l
-          echo "## 转档结果" >> $GITHUB_STEP_SUMMARY; echo "片长 ${DUR}s；转档 ${T}s；输出 $(du -sh out|cut -f1)" >> $GITHUB_STEP_SUMMARY
-      - name: 上传
-        run: |
-          T0=$(date +%s)
-          aws s3 cp out "s3://hxh-video/video/$NAME/" --recursive --endpoint-url "$EP" --only-show-errors \
-            --exclude "*" --include "*.ts" --content-type video/mp2t --cache-control "public, max-age=31536000, immutable"
-          aws s3 cp out/index.m3u8 "s3://hxh-video/video/$NAME/index.m3u8" --endpoint-url "$EP" --only-show-errors \
-            --content-type application/vnd.apple.mpegurl --cache-control "public, max-age=300"
-          echo "UL=$(( $(date +%s)-T0 ))s"; echo "输出：video/$NAME/index.m3u8" | tee -a $GITHUB_STEP_SUMMARY
+          tg(){ curl -s "https://api.telegram.org/bot$BOT/sendMessage" --data-urlencode chat_id="$CHAT" --data-urlencode text="$1" >/dev/null; }
+          up_tg(){ # $1 档案 $2 资料夹
+            for i in 1 2 3 4 5 6; do
+              r=$(curl -s -m 300 -H "Authorization: Bearer $IMGBED_TOKEN" -F "file=@$1" \
+                "$IMGBED/upload?uploadFolder=$2&uploadNameType=origin&channelName=Telegram_env&returnFormat=default&autoRetry=true")
+              echo "$r" | jq -e '.[0].src' >/dev/null 2>&1 && return 0
+              echo "  重试 $i：$(echo "$r" | head -c 120)"; sleep $((i*8))
+            done; return 1; }
+          while read -r KEY; do
+            [ -n "$KEY" ] || continue
+            case "$KEY" in inbox/*) ;; *) echo "只处理 inbox/：$KEY"; continue;; esac
+            B=$(basename "$KEY"); B="${B%.*}"
+            NAME=$(printf %s "$B" | tr 'A-Z' 'a-z' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+|-+$//g' | cut -c1-40)
+            [ ${#NAME} -ge 3 ] || NAME="v$(TZ=Asia/Tokyo date +%m%d%H%M)"
+            NAME="$NAME-$(printf %s "$KEY" | sha1sum | cut -c1-4)"
+            echo "=== $KEY → video/$NAME/"
+            rm -rf in.bin out; mkdir out
+            T0=$(date +%s); aws s3 cp "s3://hxh-video/$KEY" in.bin --endpoint-url "$EP" --only-show-errors || { echo 下载失败; continue; }
+            SZ=$(stat -c %s in.bin); DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 in.bin | cut -d. -f1)
+            echo "原档 $((SZ/1048576)) MB，片长 ${DUR}s，下载 $(( $(date +%s)-T0 ))s"
+            T0=$(date +%s)
+            ffmpeg -hide_banner -loglevel error -i in.bin -vf "scale=-2:'min($H,ih)'" -c:v libx264 -preset veryfast -crf 23 -g 60 -keyint_min 60 -sc_threshold 0 \
+              -c:a aac -b:a 128k -ac 2 -f hls -hls_time 10 -hls_playlist_type vod -hls_segment_filename "out/seg_%04d.ts" out/index.m3u8 || { tg "❌ 转档失败：$KEY"; continue; }
+            TT=$(( $(date +%s)-T0 )); NF=$(ls out | wc -l); OUT=$(du -sh out | cut -f1)
+            echo "转档 ${TT}s，输出 $NF 个档 $OUT"
+            T0=$(date +%s)
+            aws s3 cp out "s3://hxh-video/video/$NAME/" --recursive --endpoint-url "$EP" --only-show-errors \
+              --exclude "*" --include "*.ts" --content-type video/mp2t --cache-control "public, max-age=31536000, immutable"
+            aws s3 cp out/index.m3u8 "s3://hxh-video/video/$NAME/index.m3u8" --endpoint-url "$EP" --only-show-errors \
+              --content-type application/vnd.apple.mpegurl --cache-control "public, max-age=300"
+            echo "R2 上传 $(( $(date +%s)-T0 ))s"
+            T0=$(date +%s); ok=1
+            for f in out/*.ts out/index.m3u8; do up_tg "$f" "hls/$NAME" || { ok=0; echo "/tg 上传失败 $f"; break; }; done
+            echo "/tg 上传 $(( $(date +%s)-T0 ))s，结果 $ok"
+            if [ $ok = 1 ]; then
+              aws s3 rm "s3://hxh-video/$KEY" --endpoint-url "$EP" --only-show-errors && echo "已删收件夹原档"
+              tg "✅ 转好了：$B
+          片长 ${DUR}s · 转档 ${TT}s · $OUT
+          播放：$SITE/video/$NAME/index.m3u8"
+            else
+              tg "⚠️ $B 已转好放进 R2，但备份到 /tg 失败，原档先留在收件夹（下次会重转）
+          播放：$SITE/video/$NAME/index.m3u8"
+            fi
+            { echo "### $B"; echo "片长 ${DUR}s；转档 ${TT}s；$OUT；/tg 备份 $ok"; echo "$SITE/video/$NAME/index.m3u8"; } >> $GITHUB_STEP_SUMMARY
+          done < todo.txt
