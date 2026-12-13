@@ -1,9 +1,9 @@
 # 自动转 HLS：每 10 分钟看一次 R2 hxh-video 的 inbox/（手机用 OpenList 传到 /video/inbox/），
 # 有新片就 ffmpeg 转 720p HLS → 放 R2 video/<片名>/（热）＋ ImgBed /tg 的 hls/<片名>/（冷，Telegram 频道）
 # → Telegram 通知播放网址 → 删掉 inbox 原档。也可手动指定一个档。
+# 定时：hxh-scheduler 每 10 分钟叫（2026-12-13 起不用 GitHub schedule，由 D 的 hxh-scheduler 叫）
 name: transcode
 on:
-  schedule: [{ cron: "*/10 * * * *" }]
   workflow_dispatch:
     inputs:
       key: { description: "只转这一个（例：inbox/abc.mp4）；留空 = 转 inbox/ 全部", default: "" }
